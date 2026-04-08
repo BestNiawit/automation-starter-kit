@@ -1,2 +1,339 @@
-# Placeholder for .gitlab-ci.yml
-# Add project-specific configuration here.
+stages:
+  - lint
+  - regression
+  - notify
+
+variables:
+  GIT_STRATEGY: fetch
+  PIP_CACHE_DIR: "$CI_PROJECT_DIR/.cache/pip"
+  TEST_ENV: "ci"
+  TEST_LANG: "th"
+  TEST_TAG: "regression"
+  TEST_PATH: "./testcases"
+  ROBOT_OUTPUT_DIR: "testresult"
+  ROBOT_SUMMARY_DIR: "testresult/summary"
+
+cache:
+  key: "pip-${CI_COMMIT_REF_SLUG}"
+  paths:
+    - .cache/pip
+
+lint_robot:
+  stage: lint
+  image: python:3.12-slim
+  timeout: 20m
+  retry:
+    max: 1
+    when:
+      - runner_system_failure
+      - stuck_or_timeout_failure
+  before_script:
+    - python -m venv .venv312
+    - . .venv312/bin/activate
+    - pip install --upgrade pip setuptools wheel
+    - pip install -r requirements.txt
+  script:
+    - . .venv312/bin/activate
+    - robocop --reports return_status --threshold W testcases keywords resources
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+      when: on_success
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      when: on_success
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+      when: on_success
+    - when: manual
+
+regression_ui:
+  stage: regression
+  image: python:3.12-slim
+  timeout: 45m
+  retry:
+    max: 1
+    when:
+      - runner_system_failure
+      - stuck_or_timeout_failure
+  before_script:
+    - apt-get update
+    - apt-get install -y --no-install-recommends chromium fonts-noto-core
+    - rm -f /usr/bin/chromedriver || true
+    - rm -rf /var/lib/apt/lists/*
+    - python -m venv .venv312
+    - . .venv312/bin/activate
+    - pip install --upgrade pip setuptools wheel
+    - pip install -r requirements.txt
+  script:
+    - . .venv312/bin/activate
+    - mkdir -p "$ROBOT_OUTPUT_DIR" "$ROBOT_SUMMARY_DIR"
+    - export RUN_TS="$(date -u +%Y%m%d_%H%M%S)"
+    - export RUN_TS_ISO="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    - set +e
+    - |
+      if [ -n "$TEST_TAG" ]; then
+        robot -d "$ROBOT_OUTPUT_DIR" --xunit "$ROBOT_OUTPUT_DIR/xunit.xml" -v ENV:"$TEST_ENV" -v LANG:"$TEST_LANG" -i "$TEST_TAG" "$TEST_PATH"
+      else
+        robot -d "$ROBOT_OUTPUT_DIR" --xunit "$ROBOT_OUTPUT_DIR/xunit.xml" -v ENV:"$TEST_ENV" -v LANG:"$TEST_LANG" "$TEST_PATH"
+      fi
+    - export ROBOT_EXIT_CODE=$?
+    - set -e
+    - |
+      python - <<'PY'
+      import json
+      import os
+      import xml.etree.ElementTree as ET
+      from pathlib import Path
+
+      output_dir = Path(os.environ["ROBOT_OUTPUT_DIR"])
+      summary_dir = Path(os.environ["ROBOT_SUMMARY_DIR"])
+      output_xml = output_dir / "output.xml"
+
+      total = passed = failed = skipped = 0
+      failed_tests = []
+
+      if output_xml.exists():
+          root = ET.parse(output_xml).getroot()
+          for test in root.iter("test"):
+              status_node = test.find("status")
+              if status_node is None:
+                  continue
+              status = status_node.attrib.get("status", "").upper()
+              name = test.attrib.get("name", "")
+              total += 1
+              if status == "PASS":
+                  passed += 1
+              elif status == "SKIP":
+                  skipped += 1
+              else:
+                  failed += 1
+                  failed_tests.append(name)
+
+      summary = {
+          "run_id": os.environ["RUN_TS"],
+          "run_datetime_utc": os.environ["RUN_TS_ISO"],
+          "project": os.environ.get("CI_PROJECT_PATH", ""),
+          "pipeline_id": os.environ.get("CI_PIPELINE_ID", ""),
+          "pipeline_url": os.environ.get("CI_PIPELINE_URL", ""),
+          "job_id": os.environ.get("CI_JOB_ID", ""),
+          "job_url": os.environ.get("CI_JOB_URL", ""),
+          "branch": os.environ.get("CI_COMMIT_REF_NAME", ""),
+          "commit_sha": os.environ.get("CI_COMMIT_SHA", ""),
+          "test_env": os.environ.get("TEST_ENV", ""),
+          "test_lang": os.environ.get("TEST_LANG", ""),
+          "test_tag": os.environ.get("TEST_TAG", ""),
+          "result": "PASS" if os.environ.get("ROBOT_EXIT_CODE", "1") == "0" else "FAIL",
+          "stats": {
+              "total": total,
+              "passed": passed,
+              "failed": failed,
+              "skipped": skipped,
+          },
+          "failed_tests": failed_tests[:50],
+      }
+
+      summary_dir.mkdir(parents=True, exist_ok=True)
+      latest_file = summary_dir / "summary_latest.json"
+      ts_file = summary_dir / f"summary_{os.environ['RUN_TS']}.json"
+
+      payload = json.dumps(summary, ensure_ascii=False, indent=2)
+      latest_file.write_text(payload, encoding="utf-8")
+      ts_file.write_text(payload, encoding="utf-8")
+      print(f"wrote: {latest_file}")
+      print(f"wrote: {ts_file}")
+      PY
+    - |
+      LATEST_PDF="$ROBOT_OUTPUT_DIR/test_artifacts/latest/reports/test_report.pdf"
+      SUMMARY_PDF="$ROBOT_SUMMARY_DIR/test_report_latest.pdf"
+      if [ -f "$LATEST_PDF" ]; then
+        cp "$LATEST_PDF" "$SUMMARY_PDF"
+        echo "wrote: $SUMMARY_PDF"
+      else
+        echo "pdf not found at: $LATEST_PDF"
+      fi
+    - exit "$ROBOT_EXIT_CODE"
+  artifacts:
+    when: always
+    expire_in: 14 days
+    paths:
+      - testresult/
+    reports:
+      junit: testresult/xunit.xml
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+      when: on_success
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      when: on_success
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+      when: on_success
+    - when: manual
+
+notify_discord:
+  stage: notify
+  image: python:3.12-slim
+  allow_failure: true
+  when: always
+  needs:
+    - job: regression_ui
+      artifacts: true
+      optional: true
+  script:
+    - |
+      if ! command -v curl >/dev/null 2>&1; then
+        apt-get update
+        apt-get install -y --no-install-recommends curl ca-certificates
+        rm -rf /var/lib/apt/lists/*
+      fi
+    - |
+      export WEBHOOK_URL="${DISCORD_WEBHOOK_URL:-}"
+      if [ -z "$WEBHOOK_URL" ]; then
+        echo "DISCORD_WEBHOOK_URL is not set. Skip Discord notification."
+        exit 0
+      fi
+      WEBHOOK_URL="${WEBHOOK_URL/https:\/\/discordapp.com\//https:\/\/discord.com\/}"
+    - |
+      python - <<'PY'
+      import json
+      import os
+      from pathlib import Path
+
+      summary_path = Path("testresult/summary/summary_latest.json")
+      summary = {}
+      total = passed = failed = skipped = 0
+      failed_tests = []
+      summary_result = ""
+      run_datetime_utc = ""
+      regression_job_url = ""
+      max_failed_display = int(os.environ.get("DISCORD_MAX_FAILED_DISPLAY", "8"))
+
+      if summary_path.exists():
+          summary = json.loads(summary_path.read_text(encoding="utf-8"))
+          stats = summary.get("stats", {})
+          total = stats.get("total", 0)
+          passed = stats.get("passed", 0)
+          failed = stats.get("failed", 0)
+          skipped = stats.get("skipped", 0)
+          failed_tests = summary.get("failed_tests", [])
+          summary_result = str(summary.get("result", "")).upper()
+          run_datetime_utc = summary.get("run_datetime_utc", "")
+          regression_job_url = summary.get("job_url", "")
+
+      pipeline_status = os.environ.get("CI_PIPELINE_STATUS", "").lower()
+      if summary_result in ("PASS", "FAIL"):
+          status_label = summary_result
+      elif pipeline_status in ("success", "passed"):
+          status_label = "PASS"
+      elif pipeline_status == "failed":
+          status_label = "FAIL"
+      elif pipeline_status == "canceled":
+          status_label = "CANCELED"
+      elif pipeline_status in ("running", "pending"):
+          status_label = pipeline_status.upper()
+      else:
+          status_label = "UNKNOWN"
+
+      if status_label == "PASS":
+          icon = "✅"
+          color = 3066993
+      elif status_label == "FAIL":
+          icon = "❌"
+          color = 15158332
+      elif status_label == "CANCELED":
+          icon = "⏹️"
+          color = 9807270
+      else:
+          icon = "⚠️"
+          color = 15844367
+
+      project = os.environ.get("CI_PROJECT_PATH", "")
+      branch = os.environ.get("CI_COMMIT_REF_NAME", "")
+      pipeline_url = os.environ.get("CI_PIPELINE_URL", "")
+      commit_short = os.environ.get("CI_COMMIT_SHORT_SHA", "")
+      source = os.environ.get("CI_PIPELINE_SOURCE", "")
+
+      fields = [
+          {"name": "Project", "value": project or "-", "inline": True},
+          {"name": "Branch", "value": branch or "-", "inline": True},
+          {"name": "Commit", "value": f"`{commit_short}`" if commit_short else "-", "inline": True},
+          {"name": "Source", "value": source or "-", "inline": True},
+          {"name": "Status", "value": f"**{status_label}**", "inline": True},
+          {"name": "Pipeline", "value": f"[Open Pipeline]({pipeline_url})" if pipeline_url else "-", "inline": True},
+      ]
+
+      if total:
+          fields.append(
+              {
+                  "name": "Test Summary",
+                  "value": (
+                      f"🧪 Total: **{total}**\n"
+                      f"✅ Passed: **{passed}**\n"
+                      f"❌ Failed: **{failed}**\n"
+                      f"⏭️ Skipped: **{skipped}**"
+                  ),
+                  "inline": False,
+              }
+          )
+      if failed_tests:
+          shown = failed_tests[:max_failed_display]
+          failed_text = "\n".join(f"• `{name[:120]}`" for name in shown)
+          remaining = len(failed_tests) - len(shown)
+          if remaining > 0:
+              failed_text += f"\n... และอีก **{remaining}** เคส (ดูทั้งหมดใน report)"
+          fields.append({"name": f"Failed Tests (showing {len(shown)}/{len(failed_tests)})", "value": failed_text[:1024], "inline": False})
+
+      if regression_job_url:
+          log_url = f"{regression_job_url}/artifacts/file/testresult/log.html"
+          pdf_url = f"{regression_job_url}/artifacts/file/testresult/summary/test_report_latest.pdf"
+          fields.append(
+              {
+                  "name": "Reports",
+                  "value": (
+                      f"[Test Report PDF]({pdf_url}) | "
+                      f"[Log HTML]({log_url})"
+                  ),
+                  "inline": False,
+              }
+          )
+
+      embed = {
+          "title": f"{icon} GitLab Pipeline {status_label}",
+          "color": color,
+          "fields": fields,
+          "footer": {"text": "ATHM Automation CI Notification"},
+      }
+      if pipeline_url:
+          embed["url"] = pipeline_url
+      if run_datetime_utc:
+          embed["timestamp"] = run_datetime_utc
+
+      payload = {
+          "username": "GitLab CI",
+          "allowed_mentions": {"parse": []},
+          "embeds": [embed],
+      }
+      Path("discord_payload.json").write_text(
+          json.dumps(payload, ensure_ascii=False), encoding="utf-8"
+      )
+      print("wrote: discord_payload.json")
+      PY
+    - |
+      HTTP_CODE="$(curl -sS -o discord_response.txt -w "%{http_code}" \
+        -X POST "$WEBHOOK_URL" \
+        -H "Content-Type: application/json" \
+        -H "User-Agent: GitLabCI-DiscordWebhook/1.0" \
+        --data-binary @discord_payload.json || true)"
+      if [ "$HTTP_CODE" -ge 200 ] 2>/dev/null && [ "$HTTP_CODE" -lt 300 ] 2>/dev/null; then
+        echo "Discord webhook sent: HTTP $HTTP_CODE"
+      else
+        echo "Discord notify failed (HTTP ${HTTP_CODE:-unknown})"
+        if [ -s discord_response.txt ]; then
+          echo "Response body:"
+          cat discord_response.txt
+        fi
+      fi
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+      when: always
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      when: always
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+      when: always
+    - when: manual

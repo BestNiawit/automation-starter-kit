@@ -1,1 +1,16 @@
-Starter-kit placeholder for requirements.txt
+robotframework>=6.1,<7
+robotframework-seleniumlibrary==6.1.2
+robotframework-debuglibrary==2.3.0
+selenium==4.13.0
+urllib3<2
+typing_extensions>=4.10.0
+PyYAML==6.0.1
+fpdf2==2.7.9
+
+# Common quality/dev tooling
+robotframework-pabot==2.16.0
+robotcode[all]==0.99.0
+robotframework-robocop==3.2.1
+robotframework-tidy==4.14.0
+pre-commit==4.0.1
+yamllint==1.35.1
